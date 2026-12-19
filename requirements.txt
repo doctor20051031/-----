@@ -5,3 +5,9 @@ sounddevice>=0.4.6
 pyworld>=0.3.4
 matplotlib>=3.7
 Pillow>=9.5
+
+# 网页版（FastAPI）
+fastapi>=0.115
+uvicorn>=0.30
+python-multipart>=0.0.9
+websockets>=12

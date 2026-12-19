@@ -8,7 +8,8 @@ if not exist "%TMP%" mkdir "%TMP%"
 
 rem --- 1. find a python ---
 set "PY="
-if exist "%USERPROFILE%\.dsh\dsh-runtimes\dsh-plugin-desktop-primary-runtime\dependencies\python\python.exe" set "PY=%USERPROFILE%\.dsh\dsh-runtimes\dsh-plugin-desktop-primary-runtime\dependencies\python\python.exe"
+if exist "%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe" set "PY=%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
+if not defined PY if exist "%USERPROFILE%\.dsh\dsh-runtimes\dsh-plugin-desktop-primary-runtime\dependencies\python\python.exe" set "PY=%USERPROFILE%\.dsh\dsh-runtimes\dsh-plugin-desktop-primary-runtime\dependencies\python\python.exe"
 if not defined PY ( where python >nul 2>&1 && set "PY=python" )
 if not defined PY ( where py     >nul 2>&1 && set "PY=py -3" )
 if not defined PY (
@@ -31,6 +32,15 @@ if exist "%BASE%tools\_pip.py" (
 )
 if errorlevel 1 (
     echo.
+    echo [WARN] Mirror install failed. Retrying with the default package index ...
+    if exist "%BASE%tools\_pip.py" (
+        %PY% "%BASE%tools\_pip.py" install -r "%BASE%requirements.txt" --target "%BASE%pylibs" --no-cache-dir
+    ) else (
+        %PY% -m pip install -r "%BASE%requirements.txt" --target "%BASE%pylibs" --no-cache-dir
+    )
+)
+if errorlevel 1 (
+    echo.
     echo [ERROR] Install failed. Check your network, then run this file again.
     pause
     exit /b 1
@@ -38,7 +48,7 @@ if errorlevel 1 (
 
 echo.
 echo [2/2] Checking ...
-%PY% -c "import sys; sys.path.insert(0,'%BASE%pylibs'); import numpy,scipy,soundfile,sounddevice,pyworld,matplotlib; print('all dependencies OK')"
+%PY% -c "import sys; sys.path.insert(0,'%BASE%pylibs'); import numpy,scipy,soundfile,sounddevice,pyworld,matplotlib,fastapi,uvicorn,multipart,websockets; print('all dependencies OK (desktop + web)')"
 if errorlevel 1 (
     echo [WARN] Some packages failed to import. Run this file again.
     pause
@@ -47,6 +57,8 @@ if errorlevel 1 (
 
 echo.
 echo ============================================
-echo   Install finished. Now run "启动.bat".
+echo   Install finished.
+echo   Desktop app : run "启动.bat"
+echo   Web app     : run "启动网页版.bat"
 echo ============================================
 pause

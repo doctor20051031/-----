@@ -8,7 +8,8 @@ if not exist "%TMP%" mkdir "%TMP%"
 set "PYTHONIOENCODING=utf-8"
 
 set "PY="
-if exist "%USERPROFILE%\.dsh\dsh-runtimes\dsh-plugin-desktop-primary-runtime\dependencies\python\python.exe" set "PY=%USERPROFILE%\.dsh\dsh-runtimes\dsh-plugin-desktop-primary-runtime\dependencies\python\python.exe"
+if exist "%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe" set "PY=%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
+if not defined PY if exist "%USERPROFILE%\.dsh\dsh-runtimes\dsh-plugin-desktop-primary-runtime\dependencies\python\python.exe" set "PY=%USERPROFILE%\.dsh\dsh-runtimes\dsh-plugin-desktop-primary-runtime\dependencies\python\python.exe"
 if not defined PY ( where python >nul 2>&1 && set "PY=python" )
 if not defined PY ( where py     >nul 2>&1 && set "PY=py -3" )
 if not defined PY (
@@ -19,6 +20,14 @@ if not defined PY (
 
 if not exist "%BASE%pylibs\numpy" (
     echo [ERROR] Dependencies missing. Please run 安装.bat first.
+    pause
+    exit /b 1
+)
+
+%PY% -c "import sys; sys.path.insert(0, r'%BASE%pylibs'); import numpy" >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] The current Python cannot load pylibs\numpy.
+    echo Please run 安装.bat again.
     pause
     exit /b 1
 )

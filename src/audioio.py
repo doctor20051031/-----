@@ -10,6 +10,7 @@
 离线转换完全够用；麦克风实时变声仍然用 16k（见 realtime.PSR），保延迟。
 """
 import os
+import shutil
 import subprocess
 import wave
 
@@ -22,6 +23,25 @@ except Exception:                                     # pragma: no cover
 
 SR_DEFAULT = 24000
 FFMPEG = r"D:\大肥鱼\工具\ffmpeg\ffmpeg.exe"
+
+
+def _find_ffmpeg() -> str:
+    """按「环境变量 → PATH → 历史路径 → 常见安装位置」找 ffmpeg。
+
+    网页版需要把结果另存为 MP3，也可能要解码浏览器录出的音频；找不到时
+    保留历史路径作为提示，to_mp3 / load_any 会按「不可用」处理。
+    """
+    candidates = [os.environ.get("FFMPEG_BINARY", ""), shutil.which("ffmpeg") or "",
+                  FFMPEG, r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+                  r"C:\ffmpeg\bin\ffmpeg.exe", "/usr/local/bin/ffmpeg",
+                  "/usr/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return FFMPEG
+
+
+FFMPEG = _find_ffmpeg()
 
 
 def _read_wav_stdlib(path: str):
@@ -93,9 +113,10 @@ def save(path: str, x: np.ndarray, sr: int = SR_DEFAULT, subtype: str = "PCM_16"
 
 def to_mp3(wav_path: str, mp3_path: str, bitrate: str = "192k") -> bool:
     """调 ffmpeg 转 MP3（作业要求「保存为常见格式」，wav 和 mp3 都给）。"""
-    if not os.path.exists(FFMPEG):
+    exe = _find_ffmpeg()
+    if not os.path.exists(exe):
         return False
-    cmd = [FFMPEG, "-y", "-loglevel", "error", "-i", wav_path,
+    cmd = [exe, "-y", "-loglevel", "error", "-i", wav_path,
            "-codec:a", "libmp3lame", "-b:a", bitrate, mp3_path]
     try:
         subprocess.run(cmd, check=True,
@@ -119,10 +140,11 @@ def load_any(path: str, sr: int | None = SR_DEFAULT):
         return load(path, sr=sr)
     except Exception:
         pass
-    if not os.path.exists(FFMPEG):
+    exe = _find_ffmpeg()
+    if not os.path.exists(exe):
         raise RuntimeError(f"读不了这个文件，而且找不到 ffmpeg：{path}")
     tmp = os.path.join(os.path.dirname(path), "_decode_tmp.wav")
-    cmd = [FFMPEG, "-y", "-loglevel", "error", "-i", path,
+    cmd = [exe, "-y", "-loglevel", "error", "-i", path,
            "-ac", "1", "-ar", str(sr or SR_DEFAULT), tmp]
     subprocess.run(cmd, check=True,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

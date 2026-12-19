@@ -152,6 +152,7 @@ class Engine:
         self._speaking = False  # 上一块里有没有人说话（由前级判断）
         self._g_prev = None     # 上一块实际用的总增益（用于逐样点过渡，防台阶）
         self._last_frame = None # 上一帧输出（欠载时用来续上，不硬切到 0）
+        self.errors = 0         # 处理失败的块数（在界面上能看到）
 
     # -------------------------------------------------- 输入/输出回调
     def in_cb(self, indata, frames, time_info, status):
@@ -274,6 +275,47 @@ class Engine:
             y = np.pad(y, (0, self.chunk - len(y)))
         return y[:self.chunk]
 
+    def _process_hop(self, seg: np.ndarray):
+        """处理一个 hop：算法 → 50% 汉宁窗叠加 → 自动增益 / 静音闸门 / 限幅。
+
+        返回要写出的 hop 长度块；单块算法失败时返回 None 并累加 errors。
+        桌面声卡线程和网页版 WebSocket 的同步 feed 共用这一份，保证两条
+        路径的听感、延迟和容错行为一致。
+        """
+        try:
+            y = self._process(seg)
+        except Exception:
+            # 处理失败就跳过这一块：输出会空一块，接缝处只能靠限幅器兜。
+            # 计数留在这里，界面上能看到，总比悄悄吞掉强。
+            self.errors += 1
+            return None
+        # 50% 汉宁重叠叠加
+        self._out_acc[:self.chunk] += y * self._win
+        emit = self._out_acc[:self.hop]
+        self._out_acc = np.concatenate(
+            [self._out_acc[self.hop:], np.zeros(self.hop)])
+        # 限幅器：冲上去立刻压、回落慢慢放，避免逐块改增益造成的「抖」
+        g_base = self._agc * self._gate
+        peak = float(np.max(np.abs(emit))) * g_base + 1e-9
+        want = 1.0 if peak <= 0.95 else 0.95 / peak
+        if want < self._lim:
+            self._lim = want
+        else:
+            self._lim = 0.9 * self._lim + 0.1 * want
+        # 静音闸门：谱减之后还会有残留底噪，不说话时再整体压下去一档，
+        # 否则安静的时候能听见「沙——」的一条底噪，比噪音本身还烦。
+        target = 1.0 if self._speaking else GATE_FLOOR
+        rate = 0.8 if target > self._gate else 0.10
+        self._gate += (target - self._gate) * rate
+        # 三个增益在同一块里会各自跳变，直接乘上去就是接缝处的台阶
+        # （听感「咔」）。这里在整块内做线性过渡，块与块之间连续。
+        g_t = self._agc * self._gate * self._lim
+        if self._g_prev is None:
+            self._g_prev = g_t
+        ramp = np.linspace(self._g_prev, g_t, len(emit))
+        self._g_prev = g_t
+        return emit * ramp
+
     def _worker(self):
         while self.running:
             try:
@@ -284,39 +326,54 @@ class Engine:
             while len(self._acc) >= self.chunk and self.running:
                 seg = self._acc[:self.chunk]
                 self._acc = self._acc[self.hop:]
-                try:
-                    y = self._process(seg)
-                except Exception:
-                    # 处理失败就跳过这一块：输出会空一块，接缝处只能靠限幅器兜。
-                    # 计数留在这里，界面上能看到，总比悄悄吞掉强。
-                    self.errors += 1
-                    continue
-                # 50% 汉宁重叠叠加
-                self._out_acc[:self.chunk] += y * self._win
-                emit = self._out_acc[:self.hop]
-                self._out_acc = np.concatenate(
-                    [self._out_acc[self.hop:], np.zeros(self.hop)])
-                # 限幅器：冲上去立刻压、回落慢慢放，避免逐块改增益造成的「抖」
-                g_base = self._agc * self._gate
-                peak = float(np.max(np.abs(emit))) * g_base + 1e-9
-                want = 1.0 if peak <= 0.95 else 0.95 / peak
-                if want < self._lim:
-                    self._lim = want
-                else:
-                    self._lim = 0.9 * self._lim + 0.1 * want
-                # 静音闸门：谱减之后还会有残留底噪，不说话时再整体压下去一档，
-                # 否则安静的时候能听见「沙——」的一条底噪，比噪音本身还烦。
-                target = 1.0 if self._speaking else GATE_FLOOR
-                rate = 0.8 if target > self._gate else 0.10
-                self._gate += (target - self._gate) * rate
-                # 三个增益在同一块里会各自跳变，直接乘上去就是接缝处的台阶
-                # （听感「咔」）。这里在整块内做线性过渡，块与块之间连续。
-                g_t = self._agc * self._gate * self._lim
-                if self._g_prev is None:
-                    self._g_prev = g_t
-                ramp = np.linspace(self._g_prev, g_t, len(emit))
-                self._g_prev = g_t
-                self.out_q.put(emit * ramp)
+                emit = self._process_hop(seg)
+                if emit is not None:
+                    self.out_q.put(emit)
+
+    # -------------------------------------------------- 流式入口（无 sounddevice）
+    def _reset_runtime(self):
+        self._acc = np.zeros(0)
+        self._out_acc = np.zeros(2 * self.chunk)
+        self._agc = 1.0
+        self._lim = 1.0
+        self._gate = 1.0
+        self._peak_raw = 0.0
+        self._k_eff = self.k1
+        self._g_prev = None
+        self._last_frame = None
+        self.underrun = 0
+        self.errors = 0
+        self._speaking = False
+        if self.fe is not None:
+            self.fe.reset()
+
+    def prepare_stream(self):
+        """为同步 feed 初始化：一次预热 + 清空所有跨块状态，不打开声卡。"""
+        try:
+            self._process(np.zeros(self.chunk, dtype=np.float32))
+        except Exception:
+            pass
+        self._reset_runtime()
+
+    def feed(self, pcm: np.ndarray):
+        """喂入任意长度的单声道采样，返回本次能产出的 hop 块列表。
+
+        网页版 WebSocket 用这个入口把浏览器采集的 PCM 逐帧送进同一条
+        「0.30 s 分析块 + 50% 重叠」流水线；调用方应保证同一时刻只有一个线程
+        调用本方法。输出块长度固定为 hop，采样率等于构造 Engine 时的 sr。
+        """
+        pcm = np.asarray(pcm, dtype=np.float64).reshape(-1)
+        if pcm.size == 0:
+            return []
+        self._acc = np.concatenate([self._acc, pcm])
+        out = []
+        while len(self._acc) >= self.chunk:
+            seg = self._acc[:self.chunk]
+            self._acc = self._acc[self.hop:]
+            emit = self._process_hop(seg)
+            if emit is not None:
+                out.append(emit)
+        return out
 
     # -------------------------------------------------- 开关
     def start(self):
@@ -330,19 +387,7 @@ class Engine:
         self.running = True
         self.in_q = queue.Queue()
         self.out_q = queue.Queue()
-        self._acc = np.zeros(0)
-        self._out_acc = np.zeros(2 * self.chunk)
-        self._agc = 1.0
-        self._lim = 1.0
-        self._gate = 1.0
-        self._peak_raw = 0.0
-        self._k_eff = self.k1
-        self._g_prev = None
-        self._last_frame = None
-        self.underrun = 0
-        self.errors = 0
-        if self.fe is not None:
-            self.fe.reset()
+        self._reset_runtime()
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
         self.in_stream = sd.InputStream(samplerate=self.sr, channels=1,
